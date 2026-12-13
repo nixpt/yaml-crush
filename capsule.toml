@@ -1,0 +1,11 @@
+[capsule]
+name        = "yaml"
+version     = "0.1.0"
+description = "Pure-Crush YAML subset parser (zero capabilities): block/flow collections, quoted and block scalars, multi-document."
+entry       = "src/yaml.crush"
+language    = "crush"
+category    = "library"
+
+[capabilities]
+required = []
+optional = []

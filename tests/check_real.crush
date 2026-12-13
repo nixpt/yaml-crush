@@ -1,0 +1,24 @@
+// check_real.crush -- parse real fleet YAML files (needs --fs)
+import yaml { parse }
+
+fn main() {
+    let files = []
+    files.push("crush-ast/.github/workflows/ci.yml")
+    files.push("crush-ast/.github/workflows/publish.yml")
+    files.push("crush-ast/.github/workflows/release.yml")
+    files.push("crush-workspace/capsules-hub/.github/workflows/ci.yml")
+    files.push("crush-workspace/capsules-hub/.github/workflows/validate-registry.yml")
+    files.push("squadron/identities/pico.bindings.yaml")
+    files.push("squadron/identities/gus.bindings.yaml")
+    for f in files {
+        let text = fs.cat(f)
+        try {
+            let doc = parse(text)
+            print(f + " OK (" + len(collections.keys(doc)) + " top-level keys)")
+        } catch e {
+            print(f + " FAILED: " + e)
+        }
+    }
+}
+
+main()

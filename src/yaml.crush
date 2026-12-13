@@ -1,0 +1,853 @@
+// yaml.crush -- a pure-Crush YAML subset parser (zero capabilities)
+//
+// Supported: comments, blank lines, document markers (--- ...), block
+// mappings and sequences nested by indentation, plain / single-quoted /
+// double-quoted scalars, flow collections [..] {..}, block scalars | and >
+// with -/+ chomping, and the usual null/bool/int/float scalar typing.
+// Not supported (documented in README): anchors, aliases, tags, complex
+// keys, multi-line plain scalars, indentation indicators.
+
+// ---------------------------------------------------------------- helpers
+
+fn spaces(n) {
+    let s = ""
+    let i = 0
+    while i < n {
+        s = s + " "
+        i = i + 1
+    }
+    return s
+}
+
+fn trim_left(s) {
+    let i = 0
+    while i < len(s) and s[i] == " " {
+        i = i + 1
+    }
+    return str.substring(s, i, len(s))
+}
+
+fn is_blank(line) {
+    return str.trim(line) == ""
+}
+
+// str.starts_with/ends_with return Bool or 1/0 depending on the host; normalize.
+fn yes(v) {
+    if v == true {
+        return true
+    }
+    if v == 1 {
+        return true
+    }
+    return false
+}
+
+// Char index -> byte offset. len(s) counts bytes but s[i] / char_at count
+// characters, so the two only agree on ASCII text.
+fn byte_offset(s, k) {
+    let off = 0
+    let i = 0
+    while i < k {
+        let c = str.char_at(s, i)
+        if c == "" {
+            return off
+        }
+        off = off + len(c)
+        i = i + 1
+    }
+    return off
+}
+
+fn indent_of(line) {
+    let i = 0
+    while i < len(line) and str.char_at(line, i) == " " {
+        i = i + 1
+    }
+    if str.char_at(line, i) == "\t" {
+        throw "yaml: tabs are not allowed in indentation"
+    }
+    return i
+}
+
+fn strip_comment(s) {
+    let out = ""
+    let i = 0
+    let quote = ""
+    while i < len(s) {
+        let c = str.char_at(s, i)
+        if c == "" {
+            return out
+        }
+        if quote != "" {
+            if quote == "\"" and c == "\\" {
+                out = out + c
+                let nxt = str.char_at(s, i + 1)
+                if nxt != "" {
+                    out = out + nxt
+                }
+                i = i + 2
+            } else {
+                if c == quote {
+                    quote = ""
+                }
+                out = out + c
+                i = i + 1
+            }
+        } else {
+            if c == "\"" or c == "'" {
+                quote = c
+                out = out + c
+            } else if c == "#" and (i == 0 or str.char_at(s, i - 1) == " ") {
+                return out
+            } else {
+                out = out + c
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+// Index of the key/value colon: a ':' outside quotes followed by space or EOL.
+fn find_colon(s) {
+    let i = 0
+    let quote = ""
+    while i < len(s) {
+        let c = str.char_at(s, i)
+        if c == "" {
+            return -1
+        }
+        if quote != "" {
+            if quote == "\"" and c == "\\" {
+                i = i + 1
+            } else if c == quote {
+                quote = ""
+            }
+        } else {
+            if c == "\"" or c == "'" {
+                quote = c
+            } else if c == ":" {
+                if str.char_at(s, i + 1) == "" or str.char_at(s, i + 1) == " " {
+                    return i
+                }
+            } else if c == "#" and (i == 0 or str.char_at(s, i - 1) == " ") {
+                return -1
+            }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// ---------------------------------------------------------------- quoted scalars
+
+fn parse_double_quoted(s) {
+    let out = ""
+    let i = 1
+    while i < len(s) {
+        let c = str.char_at(s, i)
+        if c == "" {
+            throw "yaml: unterminated double-quoted scalar"
+        }
+        if c == "\\" {
+            let e = str.char_at(s, i + 1)
+            if e == "n" {
+                out = out + conv.chr(10)
+            } else if e == "t" {
+                out = out + conv.chr(9)
+            } else if e == "r" {
+                out = out + conv.chr(13)
+            } else if e == "\"" {
+                out = out + "\""
+            } else if e == "\\" {
+                out = out + "\\"
+            } else if e == "/" {
+                out = out + "/"
+            } else if e != "" {
+                out = out + e
+            }
+            i = i + 2
+        } else if c == "\"" {
+            return out
+        } else {
+            out = out + c
+            i = i + 1
+        }
+    }
+    throw "yaml: unterminated double-quoted scalar"
+}
+
+fn parse_single_quoted(s) {
+    let out = ""
+    let i = 1
+    while i < len(s) {
+        let c = str.char_at(s, i)
+        if c == "" {
+            throw "yaml: unterminated single-quoted scalar"
+        }
+        if c == "'" {
+            if str.char_at(s, i + 1) == "'" {
+                out = out + "'"
+                i = i + 2
+            } else {
+                return out
+            }
+        } else {
+            out = out + c
+            i = i + 1
+        }
+    }
+    throw "yaml: unterminated single-quoted scalar"
+}
+
+// ---------------------------------------------------------------- flow parser
+
+fn f_new(s) {
+    return {"s": s, "p": 0, "n": len(s)}
+}
+
+fn f_peek(f) {
+    return str.char_at(f["s"], f["p"])
+}
+
+fn f_next(f) {
+    let c = f_peek(f)
+    if f["p"] < f["n"] {
+        f["p"] = f["p"] + 1
+    }
+    return c
+}
+
+fn f_ws(f) {
+    while f["p"] < f["n"] {
+        let c = f["s"][f["p"]]
+        if c == " " or c == "\t" or c == "\n" {
+            f["p"] = f["p"] + 1
+        } else {
+            return null
+        }
+    }
+    return null
+}
+
+fn f_quoted(f, quote) {
+    f_next(f) // opening quote
+    let out = ""
+    while f["p"] < f["n"] {
+        let c = f_next(f)
+        if quote == "\"" and c == "\\" {
+            let e = f_next(f)
+            if e == "n" {
+                out = out + conv.chr(10)
+            } else if e == "t" {
+                out = out + conv.chr(9)
+            } else if e == "\"" {
+                out = out + "\""
+            } else if e == "\\" {
+                out = out + "\\"
+            } else {
+                out = out + e
+            }
+        } else if c == quote {
+            if quote == "'" and f_peek(f) == "'" {
+                out = out + "'"
+                f_next(f)
+            } else {
+                return out
+            }
+        } else {
+            out = out + c
+        }
+    }
+    throw "yaml: unterminated quoted scalar in flow"
+}
+
+fn f_plain(f) {
+    let out = ""
+    while f["p"] < f["n"] {
+        let c = f["s"][f["p"]]
+        if c == "," or c == "]" or c == "}" {
+            return out
+        }
+        out = out + c
+        f["p"] = f["p"] + 1
+    }
+    return out
+}
+
+fn typed_scalar(s) -> Any {
+    let t = str.trim(s)
+    if t == "" or t == "~" or t == "null" or t == "Null" or t == "NULL" {
+        return null
+    }
+    if t == "true" or t == "True" or t == "TRUE" {
+        return true
+    }
+    if t == "false" or t == "False" or t == "FALSE" {
+        return false
+    }
+    let n = conv.to_int(t)
+    if n != null {
+        return n
+    }
+    let x = conv.to_float(t)
+    if x != null {
+        return x
+    }
+    return t
+}
+
+// Clamp a value to Any so functions with heterogeneous branches type-check.
+fn as_any(v) {
+    return v
+}
+
+fn f_value(f) -> Any {
+    f_ws(f)
+    let c = f_peek(f)
+    if c == "[" {
+        return as_any(f_array(f))
+    }
+    if c == "{" {
+        return as_any(f_map(f))
+    }
+    if c == "\"" {
+        return as_any(f_quoted(f, "\""))
+    }
+    if c == "'" {
+        return as_any(f_quoted(f, "'"))
+    }
+    return as_any(typed_scalar(f_plain(f)))
+}
+
+fn f_array(f) {
+    f_next(f) // [
+    let a = []
+    f_ws(f)
+    if f_peek(f) == "]" {
+        f_next(f)
+        return a
+    }
+    while true {
+        a.push(f_value(f))
+        f_ws(f)
+        let c = f_next(f)
+        if c == "]" {
+            return a
+        }
+        if c != "," {
+            throw "yaml: expected ',' or ']' in flow sequence"
+        }
+    }
+    return a
+}
+
+fn f_key(f) {
+    f_ws(f)
+    let c = f_peek(f)
+    if c == "\"" {
+        return as_any(f_quoted(f, "\""))
+    }
+    if c == "'" {
+        return as_any(f_quoted(f, "'"))
+    }
+    let out = ""
+    while f["p"] < f["n"] {
+        let ch = f["s"][f["p"]]
+        if ch == ":" {
+            return as_any(str.trim(out))
+        }
+        out = out + ch
+        f["p"] = f["p"] + 1
+    }
+    return as_any(str.trim(out))
+}
+
+fn f_map(f) {
+    f_next(f) // {
+    let m = {}
+    f_ws(f)
+    if f_peek(f) == "}" {
+        f_next(f)
+        return m
+    }
+    while true {
+        let k = f_key(f)
+        f_ws(f)
+        if f_next(f) != ":" {
+            throw "yaml: expected ':' in flow mapping"
+        }
+        m["" + k] = f_value(f)
+        f_ws(f)
+        let c = f_next(f)
+        if c == "}" {
+            return m
+        }
+        if c != "," {
+            throw "yaml: expected ',' or '}' in flow mapping"
+        }
+    }
+    return m
+}
+
+// ---------------------------------------------------------------- scalars
+
+fn parse_scalar(s) -> Any {
+    let t = str.trim(strip_comment(s))
+    if t == "" {
+        return as_any(null)
+    }
+    if str.char_at(t, 0) == "\"" {
+        return as_any(parse_double_quoted(t))
+    }
+    if str.char_at(t, 0) == "'" {
+        return as_any(parse_single_quoted(t))
+    }
+    if str.char_at(t, 0) == "[" or str.char_at(t, 0) == "{" {
+        let f = f_new(t)
+        let v = f_value(f)
+        f_ws(f)
+        if f["p"] < f["n"] {
+            throw "yaml: trailing characters after flow collection"
+        }
+        return as_any(v)
+    }
+    return as_any(typed_scalar(t))
+}
+
+fn parse_key(s) {
+    let t = str.trim(s)
+    if t == "" {
+        throw "yaml: empty mapping key"
+    }
+    if str.char_at(t, 0) == "\"" {
+        return parse_double_quoted(t)
+    }
+    if str.char_at(t, 0) == "'" {
+        return parse_single_quoted(t)
+    }
+    return t
+}
+
+// ---------------------------------------------------------------- block parser
+
+fn p_new(text) {
+    let raw = str.split(text, "\n")
+    let lines = []
+    for line in raw {
+        lines.push(str.replace(line, "\r", ""))
+    }
+    return {"lines": lines, "i": 0, "n": len(lines), "anchors": {}}
+}
+
+// Split "&name rest" -> [name, rest] (rest may be "").
+fn split_amp(s) {
+    let i = 1
+    while i < len(s) and str.char_at(s, i) != " " {
+        i = i + 1
+    }
+    let name = str.substring(s, 1, byte_offset(s, i))
+    let tail = str.trim(str.substring(s, byte_offset(s, i), len(s)))
+    return [name, tail]
+}
+
+fn next_content(p) {
+    while p["i"] < p["n"] {
+        let line = p["lines"][p["i"]]
+        let t = str.trim(line)
+        if t == "" or str.char_at(t, 0) == "#" {
+            p["i"] = p["i"] + 1
+        } else {
+            return p["i"]
+        }
+    }
+    return -1
+}
+
+fn block_scalar_value(p, parent_indent, indicator) {
+    let style = indicator[0]
+    let chomp = ""
+    if len(indicator) > 1 {
+        chomp = indicator[1]
+    }
+    let raw = []
+    let content_indent = -1
+    let go = true
+    while go and p["i"] < p["n"] {
+        let line = p["lines"][p["i"]]
+        if is_blank(line) {
+            raw.push("")
+            p["i"] = p["i"] + 1
+        } else {
+            let ind = indent_of(line)
+            if ind <= parent_indent {
+                go = false
+            } else {
+                if content_indent < 0 {
+                    content_indent = ind
+                }
+                if ind < content_indent {
+                    go = false
+                } else {
+                    raw.push(str.substring(line, content_indent, len(line)))
+                    p["i"] = p["i"] + 1
+                }
+            }
+        }
+    }
+    let trailing = 0
+    while len(raw) > 0 and raw[len(raw) - 1] == "" {
+        raw = raw[0:len(raw) - 1]
+        trailing = trailing + 1
+    }
+    let body = ""
+    if style == "|" {
+        body = str.join(raw, "\n")
+    } else {
+        let i = 0
+        while i < len(raw) {
+            if raw[i] == "" {
+                body = body + "\n"
+            } else if i > 0 and raw[i - 1] != "" {
+                body = body + " " + raw[i]
+            } else {
+                body = body + raw[i]
+            }
+            i = i + 1
+        }
+    }
+    if chomp == "-" {
+        return body
+    }
+    if body == "" {
+        return body
+    }
+    if chomp == "+" {
+        return body + str.repeat("\n", trailing + 1)
+    }
+    return body + "\n"
+}
+
+fn parse_mapping(p, indent) {
+    let m = {}
+    while true {
+        let j = next_content(p)
+        if j < 0 {
+            return m
+        }
+        let line = p["lines"][j]
+        let ind = indent_of(line)
+        if ind != indent {
+            return m
+        }
+        let t = str.substring(line, ind, len(line))
+        if yes(str.starts_with(t, "- ")) or t == "-" {
+            return m
+        }
+        let ci = find_colon(t)
+        if ci < 0 {
+            throw "yaml: expected 'key: value' at line " + (j + 1)
+        }
+        let key = parse_key(str.substring(t, 0, byte_offset(t, ci)))
+        let rest = str.trim(str.substring(t, byte_offset(t, ci + 1), len(t)))
+        if rest == "|" or rest == ">" or rest == "|-" or rest == "|+" or rest == ">-" or rest == ">+" {
+            p["i"] = j + 1
+            m[key] = block_scalar_value(p, indent, rest)
+        } else {
+            // Re-read the value as a node at indent+2: handles nested blocks,
+            // anchors/aliases, flow collections and plain scalars uniformly.
+            p["lines"][j] = spaces(indent + 2) + rest
+            let r = parse_inner(p, indent + 2)
+            if key == "<<" {
+                if r["kind"] != "map" {
+                    throw "yaml: merge key '<<' needs a mapping value"
+                }
+                let src = r["value"]
+                for k in src {
+                    if not collections.includes(collections.keys(m), k) {
+                        m[k] = src[k]
+                    }
+                }
+            } else {
+                m[key] = r["value"]
+            }
+        }
+    }
+    return m
+}
+
+fn parse_sequence(p, indent) {
+    let a = []
+    while true {
+        let j = next_content(p)
+        if j < 0 {
+            return a
+        }
+        let line = p["lines"][j]
+        let ind = indent_of(line)
+        if ind != indent {
+            return a
+        }
+        let t = str.substring(line, ind, len(line))
+        if not (yes(str.starts_with(t, "- ")) or t == "-") {
+            return a
+        }
+        let rest = str.substring(t, 1, len(t))
+        let rt = trim_left(rest)
+        if rt == "" {
+            p["lines"][j] = ""
+            p["i"] = j + 1
+            let k = next_content(p)
+            if k >= 0 and indent_of(p["lines"][k]) > indent {
+                a.push(parse_node(p, indent + 1))
+            } else {
+                a.push(null)
+            }
+        } else {
+            let ni = ind + 1 + (len(rest) - len(rt))
+            p["lines"][j] = spaces(ni) + rt
+            a.push(parse_node(p, ni))
+        }
+    }
+    return a
+}
+
+// Returns a tagged node {"kind": map|seq|scalar, "value": v} so anchors and
+// merge keys can tell what they point at without runtime type introspection.
+fn parse_inner(p, min_indent) -> Any {
+    let j = next_content(p)
+    if j < 0 {
+        return as_any({"kind": "scalar", "value": null})
+    }
+    let line = p["lines"][j]
+    let ind = indent_of(line)
+    if ind < min_indent {
+        return as_any({"kind": "scalar", "value": null})
+    }
+    let t = str.substring(line, ind, len(line))
+    let first = str.char_at(t, 0)
+    if first == "&" {
+        let parts = split_amp(t)
+        let name = parts[0]
+        let tail = parts[1]
+        if tail == "" {
+            p["i"] = j + 1
+        } else {
+            p["lines"][j] = spaces(ind) + tail
+        }
+        let r = parse_inner(p, min_indent)
+        p["anchors"][name] = r
+        return as_any(r)
+    }
+    if first == "*" {
+        p["i"] = j + 1
+        let name = str.trim(str.substring(t, byte_offset(t, 1), len(t)))
+        if not collections.includes(collections.keys(p["anchors"]), name) {
+            throw "yaml: unknown alias *" + name
+        }
+        return as_any(p["anchors"][name])
+    }
+    if first == "[" or first == "{" {
+        p["i"] = j + 1
+        return as_any({"kind": "scalar", "value": parse_scalar(t)})
+    }
+    if yes(str.starts_with(t, "- ")) or t == "-" {
+        return as_any({"kind": "seq", "value": parse_sequence(p, ind)})
+    }
+    if find_colon(t) >= 0 {
+        return as_any({"kind": "map", "value": parse_mapping(p, ind)})
+    }
+    p["i"] = j + 1
+    return as_any({"kind": "scalar", "value": parse_scalar(t)})
+}
+
+fn parse_node(p, min_indent) -> Any {
+    return as_any(parse_inner(p, min_indent)["value"])
+}
+
+// ---------------------------------------------------------------- public
+
+pub fn parse_all(text) {
+    let p = p_new(text)
+    let docs = []
+    let current = []
+    while p["i"] < p["n"] {
+        let line = p["lines"][p["i"]]
+        if line == "---" or line == "..." {
+            if len(current) > 0 {
+                let dp = p_new(str.join(current, "\n"))
+                docs.push(parse_node(dp, 0))
+                current = []
+            }
+        } else {
+            current.push(line)
+        }
+        p["i"] = p["i"] + 1
+    }
+    if len(current) > 0 {
+        let dp = p_new(str.join(current, "\n"))
+        docs.push(parse_node(dp, 0))
+    }
+    return docs
+}
+
+pub fn parse(text) {
+    let docs = parse_all(text)
+    if len(docs) == 0 {
+        return null
+    }
+    return docs[0]
+}
+
+// ---------------------------------------------------------------- emitter
+// emit(v) re-formats json.stringify(v) as block YAML. Going through the JSON
+// text is what lets it work without runtime type introspection: the text
+// already says which node is a map, a sequence or a scalar.
+
+fn e_new(s) {
+    return {"s": s, "p": 0, "n": len(s)}
+}
+
+fn e_peek(st) {
+    return str.char_at(st["s"], st["p"])
+}
+
+fn e_next(st) {
+    let c = e_peek(st)
+    if st["p"] < st["n"] {
+        st["p"] = st["p"] + 1
+    }
+    return c
+}
+
+fn e_ws(st) {
+    while st["p"] < st["n"] {
+        let c = e_peek(st)
+        if c == " " or c == "\n" or c == "\t" {
+            st["p"] = st["p"] + 1
+        } else {
+            return null
+        }
+    }
+    return null
+}
+
+// Copy a JSON string token verbatim: JSON double-quoted strings are valid
+// YAML double-quoted scalars, escapes included.
+fn e_raw_string(st) {
+    let out = e_next(st)
+    while st["p"] < st["n"] {
+        let c = e_next(st)
+        out = out + c
+        if c == "\\" {
+            out = out + e_next(st)
+        } else if c == "\"" {
+            return out
+        }
+    }
+    throw "yaml: emit could not read a JSON string"
+}
+
+fn e_scalar(st) {
+    let c = e_peek(st)
+    if c == "\"" {
+        return e_raw_string(st)
+    }
+    let out = ""
+    while st["p"] < st["n"] {
+        let ch = e_peek(st)
+        if ch == "," or ch == "]" or ch == "}" {
+            return str.trim(out)
+        }
+        out = out + ch
+        st["p"] = st["p"] + 1
+    }
+    return str.trim(out)
+}
+
+fn e_node(st, indent) -> Any {
+    e_ws(st)
+    let c = e_peek(st)
+    if c == "{" {
+        return as_any(e_map(st, indent))
+    }
+    if c == "[" {
+        return as_any(e_seq(st, indent))
+    }
+    return as_any(e_scalar(st))
+}
+
+fn e_map(st, indent) {
+    e_next(st) // {
+    e_ws(st)
+    if e_peek(st) == "}" {
+        e_next(st)
+        return "{}"
+    }
+    let out = ""
+    while true {
+        e_ws(st)
+        let key = e_raw_string(st)
+        e_ws(st)
+        e_next(st) // :
+        e_ws(st)
+        let c = e_peek(st)
+        if c == "{" or c == "[" {
+            let nested = e_node(st, indent + 2)
+            if nested == "{}" or nested == "[]" {
+                out = out + spaces(indent) + key + ": " + nested + "\n"
+            } else {
+                out = out + spaces(indent) + key + ":\n" + nested
+            }
+        } else {
+            out = out + spaces(indent) + key + ": " + e_scalar(st) + "\n"
+        }
+        e_ws(st)
+        let sep = e_next(st)
+        if sep == "}" {
+            return out
+        }
+    }
+    return out
+}
+
+fn e_seq(st, indent) {
+    e_next(st) // [
+    e_ws(st)
+    if e_peek(st) == "]" {
+        e_next(st)
+        return "[]"
+    }
+    let out = ""
+    while true {
+        e_ws(st)
+        let c = e_peek(st)
+        if c == "{" or c == "[" {
+            let nested = e_node(st, indent + 2)
+            if nested == "{}" or nested == "[]" {
+                out = out + spaces(indent) + "- " + nested + "\n"
+            } else {
+                out = out + spaces(indent) + "-\n" + nested
+            }
+        } else {
+            out = out + spaces(indent) + "- " + e_scalar(st) + "\n"
+        }
+        e_ws(st)
+        let sep = e_next(st)
+        if sep == "]" {
+            return out
+        }
+    }
+    return out
+}
+
+pub fn emit(v) {
+    let js = json.stringify(v)
+    let st = e_new(js)
+    let text = e_node(st, 0)
+    let c = str.char_at(js, 0)
+    if (c == "{" or c == "[") and len(js) > 2 {
+        return text
+    }
+    return text + "\n"
+}
