@@ -1,5 +1,11 @@
-// check_real.crush -- parse real fleet YAML files (needs --fs)
-import yaml { parse }
+// check_real.crush -- parse real fleet YAML and round-trip it through the emitter
+// (needs --fs; run from /workspace/projects with --fs-root /workspace/projects)
+//
+//   crush-run run --fs --fs-root /workspace/projects -L src tests/check_real.crush < /dev/null
+//
+// Exact round-trip = parse(text) == parse(emit(parse(text))). A file that parses
+// but does not round-trip exactly is named, so the gap is countable, not hidden.
+import yaml { parse, emit }
 
 fn main() {
     let files = []
@@ -10,15 +16,24 @@ fn main() {
     files.push("crush-workspace/capsules-hub/.github/workflows/validate-registry.yml")
     files.push("squadron/identities/pico.bindings.yaml")
     files.push("squadron/identities/gus.bindings.yaml")
+    let parsed = 0
+    let exact = 0
+    let failed = 0
     for f in files {
-        let text = fs.cat(f)
         try {
-            let doc = parse(text)
-            print(f + " OK (" + len(collections.keys(doc)) + " top-level keys)")
+            let a = parse(fs.cat(f))
+            parsed = parsed + 1
+            let text = emit(a)
+            let b = parse(text)
+            if a == b {
+                exact = exact + 1
+            } else {
+                print(f + " PARSED, round-trip differs")
+            }
         } catch e {
+            failed = failed + 1
             print(f + " FAILED: " + e)
         }
     }
+    print("parsed " + conv.to_str(parsed) + "/" + conv.to_str(len(files)) + ", exact round-trip " + conv.to_str(exact) + "/" + conv.to_str(len(files)) + ", failed " + conv.to_str(failed))
 }
-
-main()

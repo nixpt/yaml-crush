@@ -1,6 +1,6 @@
 // test_yaml.crush -- unit tests for src/yaml.crush
 // run: crush-run run -L src --max-steps 50000000 tests/test_yaml.crush < /dev/null
-import yaml { parse, parse_all, emit }
+import yaml { parse, parse_all, emit, emit_all }
 
 fn check(cond, msg) {
     if not cond {
@@ -97,14 +97,58 @@ fn main() {
     eq(len(sa["copy"]), 2, "alias sequence len")
     eq(sa["copy"][1], 2, "alias sequence item")
 
-    // emitter: JSON-compatible YAML that round-trips through parse
+    // emitter: YAML that round-trips through parse
     let v = {"a": 1, "b": [2, 3], "c": {"d": "x"}, "e": null}
     let text = emit(v)
-    check(str.contains(text, "\"a\": 1"), "emit mapping line")
+    check(str.contains(text, "a: 1"), "emit mapping line")
     eq(parse(text), v, "emit map round-trip")
     eq(parse(emit([1, 2, 3])), [1, 2, 3], "emit sequence round-trip")
     eq(parse(emit("hi")), "hi", "emit scalar round-trip")
     eq(parse(emit({})), {}, "emit empty map round-trip")
+    eq(parse(emit([])), [], "emit empty seq round-trip")
+    eq(parse(emit("123")), "123", "emit quotes a number-looking string")
+    eq(parse(emit("true")), "true", "emit quotes a bool-looking string")
+    eq(parse(emit("a: b")), "a: b", "emit quotes a colon-space string")
+    eq(parse(emit({"k": [ {"x": 1}, [2, 3] ]})), {"k": [ {"x": 1}, [2, 3] ]}, "emit nested round-trip")
+
+    // ---- v0.2: anchors and aliases inside flow collections
+    let fa = parse("xs: [&a 1, *a, &b {k: 2}, *b]\n")
+    eq(fa["xs"], [1, 1, {"k": 2}, {"k": 2}], "flow anchor/alias")
+
+    // ---- v0.2: merge of a sequence of mappings (first mapping wins)
+    let ms = parse("base: &b\n  x: 1\n  common: base\nother: &o\n  y: 2\n  common: other\nm:\n  <<: [*b, *o]\n  z: 3\n")
+    eq(ms["m"]["x"], 1, "merge seq: first map")
+    eq(ms["m"]["y"], 2, "merge seq: second map")
+    eq(ms["m"]["z"], 3, "merge seq: explicit key")
+    eq(ms["m"]["common"], "base", "merge seq: first mapping wins")
+
+    // a merge inside a flow map
+    let fm = parse("a: &a {x: 1}\nm: {<<: *a, y: 2}\n")
+    eq(fm["m"], {"x": 1, "y": 2}, "flow merge key")
+
+    // ---- v0.2: multi-line plain scalar (folded with spaces)
+    let ml = parse("note: this is\n  one long\n  plain scalar\nnext: 2\n")
+    eq(ml["note"], "this is one long plain scalar", "multi-line plain scalar")
+    eq(ml["next"], 2, "multi-line plain stops at the next key")
+
+    // ---- v0.2: block scalar indentation indicator
+    let bi = parse("k: |2\n    two extra spaces\n  base\n")
+    eq(bi["k"], "  two extra spaces\nbase\n", "|2 indentation indicator")
+
+    // ---- v0.2: block scalar in a sequence item
+    let bs = parse("- |\n  a\n  b\n- next\n")
+    eq(bs[0], "a\nb\n", "block scalar in a sequence")
+    eq(bs[1], "next", "sequence continues after a block scalar")
+
+    // ---- v0.2: tags
+    let tg = parse("s: !!str 007\nn: !!int \"42\"\nx: !custom hello\n")
+    eq(tg["s"], "007", "!!str keeps leading zeros")
+    eq(tg["n"], 42, "!!int coerces")
+    eq(tg["x"], "hello", "custom tag is a documented no-op")
+
+    // ---- v0.2: emit_all separates documents
+    let two = emit_all([{"a": 1}, {"b": 2}])
+    eq(parse_all(two), [{"a": 1}, {"b": 2}], "emit_all round-trip")
 
     print("all yaml tests passed")
 }

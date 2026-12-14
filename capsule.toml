@@ -1,7 +1,7 @@
 [capsule]
 name        = "yaml"
-version     = "0.1.0"
-description = "Pure-Crush YAML subset parser (zero capabilities): block/flow collections, quoted and block scalars, multi-document."
+version     = "0.2.0"
+description = "Pure-Crush YAML subset parser and emitter (zero capabilities): block/flow collections, anchors/aliases and merge keys in both contexts, tags, multi-line plain scalars, block scalar indicators, real emitter, multi-document."
 entry       = "src/yaml.crush"
 language    = "crush"
 category    = "library"

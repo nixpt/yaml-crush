@@ -2,10 +2,14 @@
 //
 // Supported: comments, blank lines, document markers (--- ...), block
 // mappings and sequences nested by indentation, plain / single-quoted /
-// double-quoted scalars, flow collections [..] {..}, block scalars | and >
-// with -/+ chomping, and the usual null/bool/int/float scalar typing.
-// Not supported (documented in README): anchors, aliases, tags, complex
-// keys, multi-line plain scalars, indentation indicators.
+// double-quoted scalars, multi-line plain scalars, flow collections [..] {..},
+// block scalars | and > with -/+ chomping and explicit indentation indicators
+// (|2), anchors and aliases (&a / *a) in both block and flow context, merge
+// keys <<: with a mapping or a sequence of mappings, standard tags
+// (!!str/!!int/!!float/!!bool/!!null -- custom tags are dropped, documented),
+// and the usual null/bool/int/float scalar typing.
+// Not supported (documented in README): complex keys (? :), custom tag
+// preservation, directives (%YAML), and full YAML 1.2 resolution rules.
 
 // ---------------------------------------------------------------- helpers
 
@@ -203,7 +207,7 @@ fn parse_single_quoted(s) {
 // ---------------------------------------------------------------- flow parser
 
 fn f_new(s) {
-    return {"s": s, "p": 0, "n": len(s)}
+    return {"s": s, "p": 0, "n": len(s), "anchors": {}}
 }
 
 fn f_peek(f) {
@@ -302,9 +306,127 @@ fn as_any(v) {
     return v
 }
 
+// No type introspection in source: probe the value's JSON shape.
+fn json_kind(v) {
+    let c = str.char_at(json.stringify(v), 0)
+    if c == "{" {
+        return "map"
+    }
+    if c == "[" {
+        return "array"
+    }
+    if c == "\"" {
+        return "string"
+    }
+    if c == "t" || c == "f" {
+        return "bool"
+    }
+    if c == "n" {
+        return "null"
+    }
+    return "number"
+}
+
+// Standard YAML tags coerce; custom tags (!foo, !<...>) are dropped (documented).
+fn apply_tag(tag, v) {
+    if tag == "!!str" {
+        return as_any(conv.to_str(v))
+    }
+    if tag == "!!int" {
+        return as_any(conv.to_int(v))
+    }
+    if tag == "!!float" {
+        return as_any(conv.to_float(v))
+    }
+    if tag == "!!bool" {
+        return as_any(conv.to_bool(v))
+    }
+    if tag == "!!null" {
+        return as_any(null)
+    }
+    return as_any(v)
+}
+
+// A tagged plain scalar types with the tag FIRST: !!str 007 must stay "007".
+fn parse_scalar_tagged(s, tag) -> Any {
+    let t = str.trim(strip_comment(s))
+    if tag == "!!str" {
+        return as_any(t)
+    }
+    if tag == "!!int" {
+        return as_any(conv.to_int(t))
+    }
+    if tag == "!!float" {
+        return as_any(conv.to_float(t))
+    }
+    if tag == "!!bool" {
+        return as_any(conv.to_bool(t))
+    }
+    if tag == "!!null" {
+        return as_any(null)
+    }
+    return parse_scalar(s)
+}
+
+// Merge key <<: first mapping wins, explicit keys already present win too.
+fn merge_map(dst, src) {
+    for k in src {
+        if not collections.includes(collections.keys(dst), k) {
+            dst[k] = src[k]
+        }
+    }
+    return null
+}
+
+fn merge_into(dst, v) {
+    let kind = json_kind(v)
+    if kind == "map" {
+        merge_map(dst, v)
+        return null
+    }
+    if kind == "array" {
+        for src in v {
+            merge_into(dst, src)
+        }
+        return null
+    }
+    throw "yaml: merge key '<<' needs a mapping or a sequence of mappings"
+}
+
 fn f_value(f) -> Any {
     f_ws(f)
     let c = f_peek(f)
+    if c == "&" {
+        f_next(f)
+        let name = f_name(f)
+        f_ws(f)
+        let v = f_value(f)
+        f["anchors"][name] = v
+        return as_any(v)
+    }
+    if c == "*" {
+        f_next(f)
+        let name = f_name(f)
+        if not collections.includes(collections.keys(f["anchors"]), name) {
+            throw "yaml: unknown alias *" + name
+        }
+        return as_any(f["anchors"][name])
+    }
+    if c == "!" {
+        let tag = f_tag(f)
+        f_ws(f)
+        let nc = f_peek(f)
+        if nc == "[" or nc == "{" {
+            return as_any(f_value(f)) // structural tag: the shape speaks for itself
+        }
+        if nc == "\"" {
+            return as_any(apply_tag(tag, f_quoted(f, "\"")))
+        }
+        if nc == "'" {
+            return as_any(apply_tag(tag, f_quoted(f, "'")))
+        }
+        return as_any(parse_scalar_tagged(f_plain(f), tag))
+    }
     if c == "[" {
         return as_any(f_array(f))
     }
@@ -318,6 +440,33 @@ fn f_value(f) -> Any {
         return as_any(f_quoted(f, "'"))
     }
     return as_any(typed_scalar(f_plain(f)))
+}
+
+// A flow-context name: runs until whitespace or a flow delimiter.
+fn f_name(f) {
+    let out = ""
+    while f["p"] < f["n"] {
+        let ch = f["s"][f["p"]]
+        if ch == " " or ch == "\t" or ch == "\n" or ch == "," or ch == "]" or ch == "}" {
+            return out
+        }
+        out = out + ch
+        f["p"] = f["p"] + 1
+    }
+    return out
+}
+
+fn f_tag(f) {
+    let out = ""
+    while f["p"] < f["n"] {
+        let ch = f["s"][f["p"]]
+        if ch == " " or ch == "\t" or ch == "\n" {
+            return out
+        }
+        out = out + ch
+        f["p"] = f["p"] + 1
+    }
+    return out
 }
 
 fn f_array(f) {
@@ -377,7 +526,13 @@ fn f_map(f) {
         if f_next(f) != ":" {
             throw "yaml: expected ':' in flow mapping"
         }
-        m["" + k] = f_value(f)
+        let val = f_value(f)
+        let ks = "" + k
+        if ks == "<<" {
+            merge_into(m, val)
+        } else {
+            m[ks] = val
+        }
         f_ws(f)
         let c = f_next(f)
         if c == "}" {
@@ -392,7 +547,23 @@ fn f_map(f) {
 
 // ---------------------------------------------------------------- scalars
 
+// The tagged-node kind for an already-parsed value (anchors store raw values).
+fn node_kind(v) {
+    let k = json_kind(v)
+    if k == "map" {
+        return "map"
+    }
+    if k == "array" {
+        return "seq"
+    }
+    return "scalar"
+}
+
 fn parse_scalar(s) -> Any {
+    return parse_scalar_anchored(s, {})
+}
+
+fn parse_scalar_anchored(s, anchors) -> Any {
     let t = str.trim(strip_comment(s))
     if t == "" {
         return as_any(null)
@@ -405,6 +576,7 @@ fn parse_scalar(s) -> Any {
     }
     if str.char_at(t, 0) == "[" or str.char_at(t, 0) == "{" {
         let f = f_new(t)
+        f["anchors"] = anchors
         let v = f_value(f)
         f_ws(f)
         if f["p"] < f["n"] {
@@ -467,11 +639,22 @@ fn next_content(p) {
 fn block_scalar_value(p, parent_indent, indicator) {
     let style = indicator[0]
     let chomp = ""
-    if len(indicator) > 1 {
-        chomp = indicator[1]
+    let explicit = -1
+    let i = 1
+    while i < len(indicator) {
+        let c = str.char_at(indicator, i)
+        if c == "-" or c == "+" {
+            chomp = c
+        } else if c == "1" or c == "2" or c == "3" or c == "4" or c == "5" or c == "6" or c == "7" or c == "8" or c == "9" {
+            explicit = conv.to_int(c)
+        }
+        i = i + 1
     }
     let raw = []
     let content_indent = -1
+    if explicit > 0 {
+        content_indent = parent_indent + explicit
+    }
     let go = true
     while go and p["i"] < p["n"] {
         let line = p["lines"][p["i"]]
@@ -550,23 +733,24 @@ fn parse_mapping(p, indent) {
         }
         let key = parse_key(str.substring(t, 0, byte_offset(t, ci)))
         let rest = str.trim(str.substring(t, byte_offset(t, ci + 1), len(t)))
-        if rest == "|" or rest == ">" or rest == "|-" or rest == "|+" or rest == ">-" or rest == ">+" {
+        let rc = str.trim(strip_comment(rest))
+        if yes(str.starts_with(rc, "|")) or yes(str.starts_with(rc, ">")) {
             p["i"] = j + 1
-            m[key] = block_scalar_value(p, indent, rest)
+            m[key] = block_scalar_value(p, indent, rc)
         } else {
             // Re-read the value as a node at indent+2: handles nested blocks,
-            // anchors/aliases, flow collections and plain scalars uniformly.
+            // anchors/aliases, tags, flow collections and plain scalars uniformly.
             p["lines"][j] = spaces(indent + 2) + rest
             let r = parse_inner(p, indent + 2)
             if key == "<<" {
-                if r["kind"] != "map" {
-                    throw "yaml: merge key '<<' needs a mapping value"
-                }
-                let src = r["value"]
-                for k in src {
-                    if not collections.includes(collections.keys(m), k) {
-                        m[k] = src[k]
+                if r["kind"] == "map" {
+                    merge_map(m, r["value"])
+                } else if r["kind"] == "seq" {
+                    for src in r["value"] {
+                        merge_map(m, src)
                     }
+                } else {
+                    throw "yaml: merge key '<<' needs a mapping or a sequence of mappings"
                 }
             } else {
                 m[key] = r["value"]
@@ -604,9 +788,15 @@ fn parse_sequence(p, indent) {
                 a.push(null)
             }
         } else {
-            let ni = ind + 1 + (len(rest) - len(rt))
-            p["lines"][j] = spaces(ni) + rt
-            a.push(parse_node(p, ni))
+            let rc = str.trim(strip_comment(rt))
+            if yes(str.starts_with(rc, "|")) or yes(str.starts_with(rc, ">")) {
+                p["i"] = j + 1
+                a.push(block_scalar_value(p, indent, rc))
+            } else {
+                let ni = ind + 1 + (len(rest) - len(rt))
+                p["lines"][j] = spaces(ni) + rt
+                a.push(parse_node(p, ni))
+            }
         }
     }
     return a
@@ -636,7 +826,7 @@ fn parse_inner(p, min_indent) -> Any {
             p["lines"][j] = spaces(ind) + tail
         }
         let r = parse_inner(p, min_indent)
-        p["anchors"][name] = r
+        p["anchors"][name] = r["value"]
         return as_any(r)
     }
     if first == "*" {
@@ -645,11 +835,40 @@ fn parse_inner(p, min_indent) -> Any {
         if not collections.includes(collections.keys(p["anchors"]), name) {
             throw "yaml: unknown alias *" + name
         }
-        return as_any(p["anchors"][name])
+        let v = p["anchors"][name]
+        return as_any({"kind": node_kind(v), "value": v})
+    }
+    if first == "!" {
+        let tag = ""
+        let ti = 0
+        while ti < len(t) {
+            let c = str.char_at(t, ti)
+            if c == " " {
+                break
+            }
+            tag = tag + c
+            ti = ti + 1
+        }
+        let rest = str.trim(str.substring(t, byte_offset(t, ti), len(t)))
+        if rest == "" {
+            p["i"] = j + 1
+            let r = parse_inner(p, min_indent)
+            return as_any({"kind": r["kind"], "value": apply_tag(tag, r["value"])})
+        }
+        let rf = str.char_at(rest, 0)
+        if rf != "[" and rf != "{" and rf != "\"" and rf != "'" and rf != "&" and rf != "*" and rf != "!" and rf != "-" {
+            // a plain scalar: type it WITH the tag first (!!str 007 must stay "007")
+            p["i"] = j + 1
+            return as_any({"kind": "scalar", "value": parse_scalar_tagged(rest, tag)})
+        }
+        p["lines"][j] = spaces(ind) + rest
+        let r = parse_inner(p, min_indent)
+        return as_any({"kind": r["kind"], "value": apply_tag(tag, r["value"])})
     }
     if first == "[" or first == "{" {
         p["i"] = j + 1
-        return as_any({"kind": "scalar", "value": parse_scalar(t)})
+        let fv = parse_scalar_anchored(t, p["anchors"])
+        return as_any({"kind": node_kind(fv), "value": fv})
     }
     if yes(str.starts_with(t, "- ")) or t == "-" {
         return as_any({"kind": "seq", "value": parse_sequence(p, ind)})
@@ -657,8 +876,49 @@ fn parse_inner(p, min_indent) -> Any {
     if find_colon(t) >= 0 {
         return as_any({"kind": "map", "value": parse_mapping(p, ind)})
     }
+    // Plain scalar: it may continue on following lines, indented at least to
+    // min_indent and not starting a new structure (`k: v`, `- item`, `---`).
     p["i"] = j + 1
-    return as_any({"kind": "scalar", "value": parse_scalar(t)})
+    let text = t
+    let blanks = 0
+    while p["i"] < p["n"] {
+        let raw = p["lines"][p["i"]]
+        if is_blank(raw) {
+            blanks = blanks + 1
+            p["i"] = p["i"] + 1
+        } else {
+            let nind = indent_of(raw)
+            if nind < min_indent {
+                break
+            }
+            let nt = str.trim(raw)
+            if str.char_at(nt, 0) == "#" {
+                break
+            }
+            if find_colon(nt) >= 0 {
+                break
+            }
+            if yes(str.starts_with(nt, "- ")) or nt == "-" {
+                break
+            }
+            if nt == "---" or nt == "..." {
+                break
+            }
+            if blanks > 0 {
+                let bi = 0
+                while bi < blanks {
+                    text = text + "\n"
+                    bi = bi + 1
+                }
+                blanks = 0
+            } else {
+                text = text + " "
+            }
+            text = text + nt
+            p["i"] = p["i"] + 1
+        }
+    }
+    return as_any({"kind": "scalar", "value": parse_scalar(text)})
 }
 
 fn parse_node(p, min_indent) -> Any {
@@ -700,154 +960,159 @@ pub fn parse(text) {
 }
 
 // ---------------------------------------------------------------- emitter
-// emit(v) re-formats json.stringify(v) as block YAML. Going through the JSON
-// text is what lets it work without runtime type introspection: the text
-// already says which node is a map, a sequence or a scalar.
+// A real emitter: it walks the value itself and decides each node's shape by
+// probing its JSON projection (the type_of-free scheme -- source has no type
+// introspection). Scalars are rendered YAML-safe: plain when unambiguous,
+// double-quoted otherwise, so parse(emit(v)) == v.
 
-fn e_new(s) {
-    return {"s": s, "p": 0, "n": len(s)}
-}
-
-fn e_peek(st) {
-    return str.char_at(st["s"], st["p"])
-}
-
-fn e_next(st) {
-    let c = e_peek(st)
-    if st["p"] < st["n"] {
-        st["p"] = st["p"] + 1
+fn needs_quote(s) {
+    if s == "" {
+        return true
     }
-    return c
-}
-
-fn e_ws(st) {
-    while st["p"] < st["n"] {
-        let c = e_peek(st)
-        if c == " " or c == "\n" or c == "\t" {
-            st["p"] = st["p"] + 1
-        } else {
-            return null
-        }
+    if str.trim(s) != s {
+        return true
     }
-    return null
+    let first = str.char_at(s, 0)
+    if first == "-" or first == "?" or first == ":" or first == "," or first == "[" or first == "]" or first == "{" or first == "}" or first == "#" or first == "&" or first == "*" or first == "!" or first == "|" or first == ">" or first == "\"" or first == "'" or first == "%" or first == "@" or first == "`" {
+        return true
+    }
+    let low = str.to_lower(s)
+    if low == "true" or low == "false" or low == "null" or low == "~" {
+        return true
+    }
+    if conv.to_int(s) != null or conv.to_float(s) != null {
+        return true
+    }
+    if yes(str.contains(s, ": ")) or yes(str.contains(s, " #")) or yes(str.contains(s, "\n")) or yes(str.contains(s, "\t")) {
+        return true
+    }
+    if yes(str.ends_with(s, ":")) {
+        return true
+    }
+    return false
 }
 
-// Copy a JSON string token verbatim: JSON double-quoted strings are valid
-// YAML double-quoted scalars, escapes included.
-fn e_raw_string(st) {
-    let out = e_next(st)
-    while st["p"] < st["n"] {
-        let c = e_next(st)
-        out = out + c
+fn quote(s) {
+    let out = "\""
+    for c in str.split(s, "") {
         if c == "\\" {
-            out = out + e_next(st)
+            out = out + "\\\\"
         } else if c == "\"" {
-            return out
+            out = out + "\\\""
+        } else if c == "\n" {
+            out = out + "\\n"
+        } else if c == "\t" {
+            out = out + "\\t"
+        } else if c == "\r" {
+            out = out + "\\r"
+        } else {
+            out = out + c
         }
     }
-    throw "yaml: emit could not read a JSON string"
+    return out + "\""
 }
 
-fn e_scalar(st) {
-    let c = e_peek(st)
-    if c == "\"" {
-        return e_raw_string(st)
-    }
-    let out = ""
-    while st["p"] < st["n"] {
-        let ch = e_peek(st)
-        if ch == "," or ch == "]" or ch == "}" {
-            return str.trim(out)
+fn emit_scalar(v) {
+    if json_kind(v) == "string" {
+        if needs_quote(v) {
+            return quote(v)
         }
-        out = out + ch
-        st["p"] = st["p"] + 1
+        return v
     }
-    return str.trim(out)
+    return json.stringify(v) // numbers, booleans and null: JSON text is valid YAML
 }
 
-fn e_node(st, indent) -> Any {
-    e_ws(st)
-    let c = e_peek(st)
-    if c == "{" {
-        return as_any(e_map(st, indent))
+fn emit_key(k) {
+    if needs_quote(k) {
+        return quote(k)
     }
-    if c == "[" {
-        return as_any(e_seq(st, indent))
-    }
-    return as_any(e_scalar(st))
+    return k
 }
 
-fn e_map(st, indent) {
-    e_next(st) // {
-    e_ws(st)
-    if e_peek(st) == "}" {
-        e_next(st)
+fn emit_map(m, indent) {
+    if len(collections.keys(m)) == 0 {
         return "{}"
     }
     let out = ""
-    while true {
-        e_ws(st)
-        let key = e_raw_string(st)
-        e_ws(st)
-        e_next(st) // :
-        e_ws(st)
-        let c = e_peek(st)
-        if c == "{" or c == "[" {
-            let nested = e_node(st, indent + 2)
-            if nested == "{}" or nested == "[]" {
-                out = out + spaces(indent) + key + ": " + nested + "\n"
+    for k in m {
+        let v = m[k]
+        let kind = json_kind(v)
+        if kind == "map" {
+            let nested = emit_map(v, indent + 2)
+            if nested == "{}" {
+                out = out + spaces(indent) + emit_key(k) + ": {}\n"
             } else {
-                out = out + spaces(indent) + key + ":\n" + nested
+                out = out + spaces(indent) + emit_key(k) + ":\n" + nested
+            }
+        } else if kind == "array" {
+            let nested = emit_seq(v, indent + 2)
+            if nested == "[]" {
+                out = out + spaces(indent) + emit_key(k) + ": []\n"
+            } else {
+                out = out + spaces(indent) + emit_key(k) + ":\n" + nested
             }
         } else {
-            out = out + spaces(indent) + key + ": " + e_scalar(st) + "\n"
-        }
-        e_ws(st)
-        let sep = e_next(st)
-        if sep == "}" {
-            return out
+            out = out + spaces(indent) + emit_key(k) + ": " + emit_scalar(v) + "\n"
         }
     }
     return out
 }
 
-fn e_seq(st, indent) {
-    e_next(st) // [
-    e_ws(st)
-    if e_peek(st) == "]" {
-        e_next(st)
+fn emit_seq(a, indent) {
+    if len(a) == 0 {
         return "[]"
     }
     let out = ""
-    while true {
-        e_ws(st)
-        let c = e_peek(st)
-        if c == "{" or c == "[" {
-            let nested = e_node(st, indent + 2)
-            if nested == "{}" or nested == "[]" {
-                out = out + spaces(indent) + "- " + nested + "\n"
+    for v in a {
+        let kind = json_kind(v)
+        if kind == "map" {
+            let nested = emit_map(v, indent + 2)
+            if nested == "{}" {
+                out = out + spaces(indent) + "- {}\n"
+            } else {
+                out = out + spaces(indent) + "-\n" + nested
+            }
+        } else if kind == "array" {
+            let nested = emit_seq(v, indent + 2)
+            if nested == "[]" {
+                out = out + spaces(indent) + "- []\n"
             } else {
                 out = out + spaces(indent) + "-\n" + nested
             }
         } else {
-            out = out + spaces(indent) + "- " + e_scalar(st) + "\n"
-        }
-        e_ws(st)
-        let sep = e_next(st)
-        if sep == "]" {
-            return out
+            out = out + spaces(indent) + "- " + emit_scalar(v) + "\n"
         }
     }
     return out
 }
 
 pub fn emit(v) {
-    let js = json.stringify(v)
-    let st = e_new(js)
-    let text = e_node(st, 0)
-    let c = str.char_at(js, 0)
-    if (c == "{" or c == "[") and len(js) > 2 {
+    let kind = json_kind(v)
+    if kind == "map" {
+        let text = emit_map(v, 0)
+        if text == "{}" {
+            return "{}\n"
+        }
         return text
     }
-    return text + "\n"
+    if kind == "array" {
+        let text = emit_seq(v, 0)
+        if text == "[]" {
+            return "[]\n"
+        }
+        return text
+    }
+    return emit_scalar(v) + "\n"
+}
+
+// Every document, separated by the YAML document marker.
+pub fn emit_all(docs) {
+    let out = ""
+    for d in docs {
+        if out != "" {
+            out = out + "---\n"
+        }
+        out = out + emit(d)
+    }
+    return out
 }
