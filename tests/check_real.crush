@@ -1,7 +1,7 @@
-// check_real.crush -- parse real fleet YAML and round-trip it through the emitter
-// (needs --fs; run from /workspace/projects with --fs-root /workspace/projects)
+// check_real.crush -- parse real-world YAML (CI workflows from sibling checkouts) and round-trip it through the emitter
+// (needs --fs; run from the parent directory of your checkouts, with --fs-root there)
 //
-//   crush-run run --fs --fs-root /workspace/projects -L src tests/check_real.crush < /dev/null
+//   crush-run run --fs --fs-root .. -L src tests/check_real.crush < /dev/null
 //
 // Exact round-trip = parse(text) == parse(emit(parse(text))). A file that parses
 // but does not round-trip exactly is named, so the gap is countable, not hidden.
@@ -12,10 +12,8 @@ fn main() {
     files.push("crush-ast/.github/workflows/ci.yml")
     files.push("crush-ast/.github/workflows/publish.yml")
     files.push("crush-ast/.github/workflows/release.yml")
-    files.push("crush-workspace/capsules-hub/.github/workflows/ci.yml")
-    files.push("crush-workspace/capsules-hub/.github/workflows/validate-registry.yml")
-    files.push("squadron/identities/pico.bindings.yaml")
-    files.push("squadron/identities/gus.bindings.yaml")
+    files.push("capsules-hub/.github/workflows/ci.yml")
+    files.push("capsules-hub/.github/workflows/validate-registry.yml")
     let parsed = 0
     let exact = 0
     let failed = 0

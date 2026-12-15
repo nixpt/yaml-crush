@@ -55,7 +55,11 @@ print(emit_all(docs))                              // all documents, --- separat
 ```
 
 The suite covers the parser's own cases plus emitter round-trips;
-`tests/check_real.crush` additionally parses real fleet YAML (GitHub workflows,
-identity bindings), round-trips it through the emitter and counts exact matches
-(7/7 parsed, 7/7 exact at the time of writing). It needs `--fs --fs-root <dir>`
-and is wired into `run-tests.sh` when the fleet checkouts are present.
+`tests/check_real.crush` additionally parses real-world YAML (the GitHub workflows
+of the crush-ast and capsules-hub repos), round-trips it through the emitter and
+counts exact matches. It needs `--fs --fs-root <dir>` and is wired into
+`run-tests.sh` when those checkouts sit next to this one (`PROJECTS=`).
+
+## License
+
+MIT OR Apache-2.0, at your option. See LICENSE-MIT and LICENSE-APACHE.
