@@ -150,6 +150,14 @@ fn main() {
     let two = emit_all([{"a": 1}, {"b": 2}])
     eq(parse_all(two), [{"a": 1}, {"b": 2}], "emit_all round-trip")
 
+    // ---- non-ASCII text through every substring path: keys, anchors, aliases, tags
+    let na = parse("café: naïve wörld\nk2: &ä héllo\nk3: *ä\nk4: !!str ünï\n")
+    eq(na["café"], "naïve wörld", "non-ASCII key and value")
+    eq(na["k2"], "héllo", "non-ASCII anchor name")
+    eq(na["k3"], "héllo", "non-ASCII alias resolves")
+    eq(na["k4"], "ünï", "tag before non-ASCII value")
+    eq(parse(emit(na)), na, "non-ASCII round-trip")
+
     print("all yaml tests passed")
 }
 

@@ -46,8 +46,10 @@ fn yes(v) {
     return false
 }
 
-// Char index -> byte offset. len(s) counts bytes but s[i] / char_at count
-// characters, so the two only agree on ASCII text.
+// Char index -> the offset str.substring takes. Crush releases that count
+// len and str.substring in bytes need the byte offset of character k; on
+// releases that count both in characters, len(c) is 1 and this returns k.
+// Summing len(char_at(s, i)) gives the right answer on either.
 fn byte_offset(s, k) {
     let off = 0
     let i = 0
