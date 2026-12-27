@@ -156,6 +156,9 @@ fn main() {
     eq(na["k2"], "héllo", "non-ASCII anchor name")
     eq(na["k3"], "héllo", "non-ASCII alias resolves")
     eq(na["k4"], "ünï", "tag before non-ASCII value")
+    let nt = parse("k5: !ä ünï\nk6: !ä\n  wörld\n")
+    eq(nt["k5"], "ünï", "non-ASCII tag, value on the same line")
+    eq(nt["k6"], "wörld", "non-ASCII tag, value on the next line")
     eq(parse(emit(na)), na, "non-ASCII round-trip")
 
     print("all yaml tests passed")
